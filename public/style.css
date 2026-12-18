@@ -31,6 +31,7 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:var(--pink)}
 .welcome{margin-bottom:20px}
 .row-between{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
 .row-center{display:flex;justify-content:center}
+.btn-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.btn-row form{margin:0}
 .badge{font-size:.8rem;font-weight:700;padding:4px 10px;border-radius:999px;background:var(--soft);color:var(--pink-d)}
 .badge.ok{background:#e8f7ef;color:var(--ok)}
 .mission-head{display:flex;justify-content:space-between;align-items:center;gap:8px}

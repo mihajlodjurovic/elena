@@ -318,6 +318,7 @@ app.get('/admin', (req, res) => {
       </div></div>`;
   }).join('') : '<p class="muted">Još nema korisnika.</p>';
 
+  const hidden = !!req.db.hideSolutions;
   const solved = done.length ? `<div class="grid">${done.sort((a, b) => b.submission.submittedAt.localeCompare(a.submission.submittedAt)).map((m) => {
     const u = req.db.users.find((x) => x.id === m.userId);
     return `<div class="sol">${m.submission.photo ? `<img src="/uploads/${esc(m.submission.photo)}" alt="">` : ''}
@@ -346,7 +347,11 @@ app.get('/admin', (req, res) => {
           <button class="btn full">Dodaj misiju</button></form>` : '<p class="muted">Prvo napravi nalog.</p>'}</section>
     </div>
     <section class="card"><h2>Korisnice i misije</h2>${usersHtml}</section>
-    <section class="card"><div class="row-between"><h2>Ko je rešio</h2><a class="btn sm" href="/resenje" target="_blank" rel="noopener">Prikaži rešenja ✨</a></div>${solved}</section>
+    <section class="card" id="resenja"><div class="row-between"><h2>Ko je rešio</h2>
+      <div class="btn-row">
+        ${done.length ? `<form method="post" action="/admin/solutions/toggle">${c}<button class="btn ghost sm">${hidden ? '👁 Prikaži rešenja' : '🙈 Sakrij rešenja'}</button></form>` : ''}
+        <a class="btn sm" href="/resenje" target="_blank" rel="noopener">Prezentacija ✨</a></div></div>
+      ${hidden && done.length ? `<p class="muted">Rešenja su sakrivena (${done.length}). Klikni „Prikaži rešenja“ da ih vidiš.</p>` : solved}</section>
   `, { wide: true, nav: logoutNav(req, '/admin/logout') }));
 });
 
@@ -390,6 +395,11 @@ app.post('/admin/users/:id/delete', (req, res) => {
     saveDb(req); setFlash(req, 'ok', `Korisnica "${u.username}" je obrisana.`);
   }
   res.redirect('/admin');
+});
+app.post('/admin/solutions/toggle', (req, res) => {
+  req.db.hideSolutions = !req.db.hideSolutions;
+  saveDb(req);
+  res.redirect('/admin#resenja');
 });
 app.post('/admin/missions', (req, res) => {
   const u = req.db.users.find((x) => x.id === req.body.userId);
