@@ -232,7 +232,7 @@ function submitForm(req, m) {
       <textarea name="text" required maxlength="5000" rows="5" placeholder="Ispričaj nam sve... 🤭">${s ? esc(s.text) : ''}</textarea></label>
     <label class="file">
       <input type="file" name="photo" accept="image/jpeg,image/png,image/webp,image/gif" ${s && s.photo ? '' : 'required'} data-preview>
-      <span class="file-ui">📸 <b>${s && s.photo ? 'Zameni fotografiju (opciono)' : 'Dodaj fotografiju dokaza'}</b><small>JPG, PNG, WEBP ili GIF · do ${MAX_MB}MB</small></span>
+      <span class="file-ui">📸 <b>${s && s.photo ? 'Zameni fotografiju (opciono)' : 'Dodaj fotografiju dokaza'}</b><small>JPG, PNG, WEBP ili GIF · velike slike se same smanje (GIF do ${MAX_MB}MB)</small></span>
       <img class="preview" alt="" hidden>
     </label>
     <label class="check"><input type="checkbox" name="resolved" value="1" required ${s ? 'checked' : ''}> <span>REŠENO</span></label>
