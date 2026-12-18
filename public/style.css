@@ -27,6 +27,7 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:var(--pink)}
 .flash{padding:10px 14px;border-radius:10px;margin-bottom:16px}
 .flash.ok{background:#e8f7ef;color:#23704c}.flash.err{background:#fdeaea;color:#a33}
 .hero{text-align:center;padding:80px 16px}
+.corner{position:fixed;top:14px;right:16px;display:flex;gap:8px;z-index:10}
 .lead{color:var(--muted);font-size:1.1rem;margin-bottom:24px}
 .welcome{margin-bottom:20px}
 .row-between{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}

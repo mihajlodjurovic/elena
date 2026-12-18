@@ -126,7 +126,11 @@ function loginLimiter(req, res, next) {
 }
 const resetLimiter = (req) => store.resetHits(req.ip + req.path).catch(() => {});
 
-const requireAdmin = (req, res, next) => req.session.role === 'admin' ? next() : res.redirect('/admin');
+const requireAdmin = (req, res, next) => {
+  if (req.session.role === 'admin') return next();
+  if (req.method === 'GET') req.session.next = req.originalUrl; // posle prijave vrati se ovde
+  res.redirect('/admin');
+};
 const requireUser = (req, res, next) => {
   if (req.session.role === 'user' && req.db.users.find((u) => u.id === req.session.uid)) return next();
   res.redirect('/user');
@@ -192,7 +196,8 @@ function loginForm(req, action, heading, sub, error) {
 
 /* ---------------- početna ---------------- */
 app.get('/', (req, res) => {
-  res.send(page('Dobrodošla', `<section class="hero">
+  res.send(page('Dobrodošla', `<nav class="corner"><a class="btn ghost sm" href="/resenje">✨ Rešenja</a><a class="btn ghost sm" href="/admin">👑 Admin</a></nav>
+  <section class="hero">
     <div class="seal big">💌</div>
     <h1>Tajne misije</h1>
     <p class="lead">Šapućemo zadatke, čuvamo tajne, slavimo uspehe.</p>
@@ -360,7 +365,8 @@ app.post('/admin/login', loginLimiter, checkCsrf, (req, res) => {
   const ok = String(username).trim() === req.db.admin.username && bcrypt.compareSync(String(password), req.db.admin.passHash);
   if (!ok) return res.status(401).send(page('Admin prijava', loginForm(req, '/admin/login', 'Admin panel', 'Samo za kraljicu misija 👑', 'Pogrešni podaci.')));
   resetLimiter(req);
-  regenerate(req, { role: 'admin' }, () => res.redirect('/admin'));
+  const next = req.session.next === '/resenje' ? '/resenje' : '/admin';
+  regenerate(req, { role: 'admin' }, () => res.redirect(next));
 });
 app.post('/admin/logout', checkCsrf, (req, res) => req.session.destroy(() => res.redirect('/admin')));
 
