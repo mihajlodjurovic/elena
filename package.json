@@ -2,7 +2,7 @@
   "name": "tajne-misije",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
@@ -15,6 +15,10 @@
     "express": "^4.22.3",
     "express-session": "^1.19.0",
     "helmet": "^9.0.0",
-    "multer": "^2.5.0"
+    "multer": "^2.5.0",
+    "redis": "^5.12.5"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

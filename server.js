@@ -5,42 +5,59 @@ const helmet = require('helmet');
 const multer = require('multer');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
-const fs = require('fs');
 const path = require('path');
+const { createStore } = require('./store');
 
 const PORT = process.env.PORT || 3000;
-const DATA_DIR = path.join(__dirname, 'data');
-const UPLOAD_DIR = path.join(__dirname, 'uploads');
-const DB_FILE = path.join(DATA_DIR, 'db.json');
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-
-/* ---------------- baza (JSON fajl) ---------------- */
-function loadDb() {
-  if (fs.existsSync(DB_FILE)) return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
-  return { admin: null, users: [], missions: [], secret: null };
-}
-const db = loadDb();
-function saveDb() {
-  const tmp = DB_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
-  fs.renameSync(tmp, DB_FILE);
-}
+const SESSION_MAX_AGE = 1000 * 60 * 60 * 8;
 const newId = () => crypto.randomBytes(8).toString('hex');
+const emptyDb = () => ({ admin: null, users: [], missions: [], secret: null });
 
-if (!db.secret) db.secret = crypto.randomBytes(48).toString('hex');
-if (!db.admin || process.env.ADMIN_PASS) {
-  const username = process.env.ADMIN_USER || (db.admin && db.admin.username) || 'admin';
-  const pass = process.env.ADMIN_PASS || crypto.randomBytes(9).toString('base64url');
-  db.admin = { username, passHash: bcrypt.hashSync(pass, 12) };
-  if (!process.env.ADMIN_PASS) {
-    fs.writeFileSync(path.join(DATA_DIR, 'admin-lozinka.txt'),
-      `Admin korisnicko ime: ${username}\nAdmin lozinka: ${pass}\n`);
-    console.log(`\n  Admin nalog napravljen -> ${username} / ${pass}\n  (sacuvano i u data/admin-lozinka.txt)\n`);
+/* ---------------- sesije u Redisu ---------------- */
+class KvSessionStore extends session.Store {
+  constructor(store) { super(); this.s = store; }
+  get(sid, cb) { this.s.sessGet(sid).then((v) => cb(null, v ? JSON.parse(v) : null), cb); }
+  set(sid, sess, cb = () => {}) {
+    const ttl = Math.max(1, Math.ceil(((sess.cookie && sess.cookie.maxAge) || SESSION_MAX_AGE) / 1000));
+    this.s.sessSet(sid, JSON.stringify(sess), ttl).then(() => cb(), cb);
   }
+  destroy(sid, cb = () => {}) { this.s.sessDel(sid).then(() => cb(), cb); }
+  touch(sid, sess, cb) { this.set(sid, sess, cb); }
 }
-saveDb();
 
+/* ---------------- početna podešavanja (admin, tajna) ---------------- */
+async function init(store) {
+  const db = (await store.getDb()) || emptyDb();
+  let changed = false;
+  if (!db.secret) { db.secret = crypto.randomBytes(48).toString('hex'); changed = true; }
+
+  const envPass = process.env.ADMIN_PASS;
+  const username = process.env.ADMIN_USER || (db.admin && db.admin.username) || 'admin';
+  const needAdmin = !db.admin ||
+    (envPass && (db.admin.username !== username || !bcrypt.compareSync(envPass, db.admin.passHash)));
+  if (needAdmin) {
+    if (!envPass && store.kind === 'redis') throw new Error('Postavi ADMIN_PASS u Environment Variables na Vercelu.');
+    const pass = envPass || crypto.randomBytes(9).toString('base64url');
+    db.admin = { username, passHash: bcrypt.hashSync(pass, 12) };
+    changed = true;
+    if (!envPass) {
+      await store.adminNote(`Admin korisnicko ime: ${username}\nAdmin lozinka: ${pass}\n`);
+      console.log(`\n  Admin nalog napravljen -> ${username} / ${pass}\n  (sacuvano i u data/admin-lozinka.txt)\n`);
+    }
+  }
+  if (changed) await store.setDb(db);
+
+  return session({
+    name: 'tajna.sid',
+    secret: process.env.SESSION_SECRET || db.secret,
+    store: store.kind === 'redis' ? new KvSessionStore(store) : undefined,
+    resave: false,
+    saveUninitialized: false,
+    cookie: { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', maxAge: SESSION_MAX_AGE },
+  });
+}
+
+function createApp(store) {
 /* ---------------- app ---------------- */
 const app = express();
 app.disable('x-powered-by');
@@ -58,15 +75,29 @@ app.use(helmet({
     },
   },
 }));
+// Na Vercelu public/ služi CDN (express.static se tamo ignoriše), lokalno ovo.
+app.use(express.static(path.join(__dirname, 'public'), { maxAge: '1h', index: false }));
 app.use(express.urlencoded({ extended: false, limit: '50kb' }));
-app.use(session({
-  name: 'tajna.sid',
-  secret: db.secret,
-  resave: false,
-  saveUninitialized: false,
-  cookie: { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', maxAge: 1000 * 60 * 60 * 8 },
-}));
-app.use('/static', express.static(path.join(__dirname, 'public'), { maxAge: '1h' }));
+
+// init se radi jednom po instanci; ako padne (npr. Redis nedostupan), pokušava se opet
+let readyP = null;
+const ready = () => readyP || (readyP = init(store).catch((e) => { readyP = null; throw e; }));
+app.use((req, res, next) => ready().then((mw) => mw(req, res, next), next));
+
+// baza se učitava za svaki zahtev; izmene se snimaju pre redirect-a (vidi saveDb)
+app.use((req, res, next) => {
+  store.getDb().then((db) => {
+    req.db = db || emptyDb();
+    const redirect = res.redirect.bind(res);
+    res.redirect = (...args) => {
+      if (!req.dirty) return redirect(...args);
+      req.dirty = false;
+      store.setDb(req.db).then(() => redirect(...args), next);
+    };
+    next();
+  }, next);
+});
+const saveDb = (req) => { req.dirty = true; };
 
 /* ---------------- pomoćne ---------------- */
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -86,22 +117,18 @@ function checkCsrf(req, res, next) {
   next();
 }
 
-// jednostavno ograničenje pokušaja prijave
-const attempts = new Map();
+// jednostavno ograničenje pokušaja prijave (u Redisu, da važi za sve instance)
 function loginLimiter(req, res, next) {
-  const key = req.ip + req.path;
-  const now = Date.now();
-  const rec = attempts.get(key) || { n: 0, t: now };
-  if (now - rec.t > 15 * 60 * 1000) { rec.n = 0; rec.t = now; }
-  if (rec.n >= 8) return res.status(429).send(page('Previše pokušaja', `<div class="card center"><h2>Previše pokušaja 🙈</h2><p>Sačekaj 15 minuta pa probaj ponovo.</p></div>`));
-  rec.n++; attempts.set(key, rec);
-  next();
+  store.hit(req.ip + req.path, 15 * 60).then((n) => {
+    if (n > 8) return res.status(429).send(page('Previše pokušaja', `<div class="card center"><h2>Previše pokušaja 🙈</h2><p>Sačekaj 15 minuta pa probaj ponovo.</p></div>`));
+    next();
+  }, next);
 }
-const resetLimiter = (req) => attempts.delete(req.ip + req.path);
+const resetLimiter = (req) => store.resetHits(req.ip + req.path).catch(() => {});
 
 const requireAdmin = (req, res, next) => req.session.role === 'admin' ? next() : res.redirect('/admin');
 const requireUser = (req, res, next) => {
-  if (req.session.role === 'user' && db.users.find((u) => u.id === req.session.uid)) return next();
+  if (req.session.role === 'user' && req.db.users.find((u) => u.id === req.session.uid)) return next();
   res.redirect('/user');
 };
 
@@ -114,24 +141,22 @@ function regenerate(req, data, cb) {
 }
 
 /* ---------------- upload ---------------- */
+// Vercel prima zahteve do 4.5MB, zato je limit 4MB
+const MAX_MB = 4;
 const ALLOWED = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' };
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: UPLOAD_DIR,
-    filename: (req, file, cb) => cb(null, crypto.randomBytes(16).toString('hex') + ALLOWED[file.mimetype]),
-  }),
-  limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 5 },
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_MB * 1024 * 1024, files: 1, fields: 5 },
   fileFilter: (req, file, cb) => cb(null, !!ALLOWED[file.mimetype]),
 });
-function isRealImage(file) {
-  const b = Buffer.alloc(12);
-  const fd = fs.openSync(file, 'r'); fs.readSync(fd, b, 0, 12, 0); fs.closeSync(fd);
+function isRealImage(b) {
+  if (!b || b.length < 12) return false;
   return (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) ||                       // jpg
-    b.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) || // png
-    b.slice(0, 4).toString() === 'GIF8' ||
-    (b.slice(0, 4).toString() === 'RIFF' && b.slice(8, 12).toString() === 'WEBP');
+    b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) || // png
+    b.subarray(0, 4).toString() === 'GIF8' ||
+    (b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP');
 }
-const removeFile = (name) => { if (name) fs.unlink(path.join(UPLOAD_DIR, path.basename(name)), () => {}); };
+const removeFile = (name) => { if (name) store.delPhoto(path.basename(name)).catch((e) => console.error(e)); };
 
 /* ---------------- layout ---------------- */
 function page(title, body, opts = {}) {
@@ -141,12 +166,12 @@ function page(title, body, opts = {}) {
 <title>${esc(title)} · Tajne misije</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,600;0,700;1,600&family=Quicksand:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/style.css">
 </head><body class="${opts.bodyClass || ''}">
 <div class="petals" aria-hidden="true"></div>
 ${opts.noHeader ? '' : `<header class="top"><a class="logo" href="/">🎀 <span>Tajne misije</span></a>${opts.nav || ''}</header>`}
 <main class="${opts.wide ? 'wide' : ''}">${body}</main>
-<script src="/static/app.js"></script>
+<script src="/app.js"></script>
 </body></html>`;
 }
 
@@ -177,10 +202,10 @@ app.get('/', (req, res) => {
 
 /* ================= KORISNIK ================= */
 app.get('/user', (req, res) => {
-  const user = req.session.role === 'user' && db.users.find((u) => u.id === req.session.uid);
+  const user = req.session.role === 'user' && req.db.users.find((u) => u.id === req.session.uid);
   if (!user) return res.send(page('Prijava', loginForm(req, '/user/login', 'Prijavi se', 'Tvoja tajna misija te čeka 🤫')));
 
-  const missions = db.missions.filter((m) => m.userId === user.id);
+  const missions = req.db.missions.filter((m) => m.userId === user.id);
   const cards = missions.length ? missions.map((m) => {
     const s = m.submission;
     return `<article class="card mission ${s ? 'done' : ''}">
@@ -207,7 +232,7 @@ function submitForm(req, m) {
       <textarea name="text" required maxlength="5000" rows="5" placeholder="Ispričaj nam sve... 🤭">${s ? esc(s.text) : ''}</textarea></label>
     <label class="file">
       <input type="file" name="photo" accept="image/jpeg,image/png,image/webp,image/gif" ${s && s.photo ? '' : 'required'} data-preview>
-      <span class="file-ui">📸 <b>${s && s.photo ? 'Zameni fotografiju (opciono)' : 'Dodaj fotografiju dokaza'}</b><small>JPG, PNG, WEBP ili GIF · do 10MB</small></span>
+      <span class="file-ui">📸 <b>${s && s.photo ? 'Zameni fotografiju (opciono)' : 'Dodaj fotografiju dokaza'}</b><small>JPG, PNG, WEBP ili GIF · do ${MAX_MB}MB</small></span>
       <img class="preview" alt="" hidden>
     </label>
     <label class="check"><input type="checkbox" name="resolved" value="1" required ${s ? 'checked' : ''}> <span>REŠENO</span></label>
@@ -219,7 +244,7 @@ const logoutNav = (req, action) => `<form method="post" action="${action}" class
 
 app.post('/user/login', loginLimiter, checkCsrf, (req, res) => {
   const { username = '', password = '' } = req.body;
-  const user = db.users.find((u) => u.username.toLowerCase() === String(username).trim().toLowerCase());
+  const user = req.db.users.find((u) => u.username.toLowerCase() === String(username).trim().toLowerCase());
   const ok = user && bcrypt.compareSync(String(password), user.passHash);
   if (!ok) return res.status(401).send(page('Prijava', loginForm(req, '/user/login', 'Prijavi se', 'Tvoja tajna misija te čeka 🤫', 'Pogrešno korisničko ime ili šifra.')));
   resetLimiter(req);
@@ -231,46 +256,56 @@ app.post('/user/missions/:id/submit', requireUser, (req, res, next) => {
   // CSRF iz query-ja jer je multipart (body se parsira tek u multeru)
   req.body = { _csrf: req.query._csrf };
   checkCsrf(req, res, next);
-}, (req, res) => {
-  const m = db.missions.find((x) => x.id === req.params.id && x.userId === req.session.uid);
+}, (req, res, next) => {
+  const m = req.db.missions.find((x) => x.id === req.params.id && x.userId === req.session.uid);
   if (!m) return res.status(404).redirect('/user');
-  upload.single('photo')(req, res, (err) => {
-    const fail = (msg) => { if (req.file) removeFile(req.file.filename); setFlash(req, 'err', msg); res.redirect('/user'); };
-    if (err) return fail(err.code === 'LIMIT_FILE_SIZE' ? 'Slika je prevelika (max 10MB).' : 'Greška pri slanju slike.');
-    const text = String(req.body.text || '').trim().slice(0, 5000);
-    if (!text) return fail('Opiši kako si uradila misiju.');
-    if (req.body.resolved !== '1') return fail('Označi polje REŠENO.');
-    if (req.file && !isRealImage(req.file.path)) return fail('Fajl nije ispravna slika.');
-    if (!req.file && !(m.submission && m.submission.photo)) return fail('Dodaj fotografiju kao dokaz.');
-    let photo = m.submission && m.submission.photo;
-    if (req.file) { removeFile(photo); photo = req.file.filename; }
-    m.submission = { text, photo, submittedAt: new Date().toISOString() };
-    saveDb();
-    setFlash(req, 'ok', 'Bravo! Misija je označena kao REŠENA 💖');
-    res.redirect('/user');
+  upload.single('photo')(req, res, async (err) => {
+    try {
+      const fail = (msg) => { setFlash(req, 'err', msg); res.redirect('/user'); };
+      if (err) return fail(err.code === 'LIMIT_FILE_SIZE' ? `Slika je prevelika (max ${MAX_MB}MB).` : 'Greška pri slanju slike.');
+      const text = String(req.body.text || '').trim().slice(0, 5000);
+      if (!text) return fail('Opiši kako si uradila misiju.');
+      if (req.body.resolved !== '1') return fail('Označi polje REŠENO.');
+      if (req.file && !isRealImage(req.file.buffer)) return fail('Fajl nije ispravna slika.');
+      if (!req.file && !(m.submission && m.submission.photo)) return fail('Dodaj fotografiju kao dokaz.');
+      let photo = m.submission && m.submission.photo;
+      if (req.file) {
+        const name = crypto.randomBytes(16).toString('hex') + ALLOWED[req.file.mimetype];
+        await store.putPhoto(name, req.file.mimetype, req.file.buffer);
+        removeFile(photo);
+        photo = name;
+      }
+      m.submission = { text, photo, submittedAt: new Date().toISOString() };
+      saveDb(req);
+      setFlash(req, 'ok', 'Bravo! Misija je označena kao REŠENA 💖');
+      res.redirect('/user');
+    } catch (e) { next(e); }
   });
 });
 
 /* ---------------- slike (zaštićene) ---------------- */
-app.get('/uploads/:file', (req, res) => {
+app.get('/uploads/:file', (req, res, next) => {
   const file = path.basename(req.params.file);
-  const m = db.missions.find((x) => x.submission && x.submission.photo === file);
+  const m = req.db.missions.find((x) => x.submission && x.submission.photo === file);
   if (!m) return res.sendStatus(404);
   const allowed = req.session.role === 'admin' || (req.session.role === 'user' && req.session.uid === m.userId);
   if (!allowed) return res.sendStatus(403);
-  res.set('Cache-Control', 'private, no-store');
-  res.sendFile(path.join(UPLOAD_DIR, file));
+  store.getPhoto(file).then((p) => {
+    if (!p) return res.sendStatus(404);
+    res.set('Cache-Control', 'private, no-store');
+    res.type(p.type).send(p.data);
+  }, next);
 });
 
 /* ================= ADMIN ================= */
 app.get('/admin', (req, res) => {
   if (req.session.role !== 'admin') return res.send(page('Admin prijava', loginForm(req, '/admin/login', 'Admin panel', 'Samo za kraljicu misija 👑')));
   const c = csrfField(req);
-  const done = db.missions.filter((m) => m.submission);
-  const userOpts = db.users.map((u) => `<option value="${u.id}">${esc(u.username)}</option>`).join('');
+  const done = req.db.missions.filter((m) => m.submission);
+  const userOpts = req.db.users.map((u) => `<option value="${u.id}">${esc(u.username)}</option>`).join('');
 
-  const usersHtml = db.users.length ? db.users.map((u) => {
-    const ms = db.missions.filter((m) => m.userId === u.id);
+  const usersHtml = req.db.users.length ? req.db.users.map((u) => {
+    const ms = req.db.missions.filter((m) => m.userId === u.id);
     return `<div class="user-row">
       <div class="user-main"><div class="avatar">${esc(u.username[0].toUpperCase())}</div>
         <div><b>${esc(u.username)}</b><div class="muted small">${ms.filter((m) => m.submission).length}/${ms.length} rešeno</div></div></div>
@@ -284,7 +319,7 @@ app.get('/admin', (req, res) => {
   }).join('') : '<p class="muted">Još nema korisnika.</p>';
 
   const solved = done.length ? `<div class="grid">${done.sort((a, b) => b.submission.submittedAt.localeCompare(a.submission.submittedAt)).map((m) => {
-    const u = db.users.find((x) => x.id === m.userId);
+    const u = req.db.users.find((x) => x.id === m.userId);
     return `<div class="sol">${m.submission.photo ? `<img src="/uploads/${esc(m.submission.photo)}" alt="">` : ''}
       <div class="sol-body"><b>${esc(u ? u.username : '?')}</b> · <span class="muted">${esc(m.title)}</span>
       <p>${esc(m.submission.text).slice(0, 160)}${m.submission.text.length > 160 ? '…' : ''}</p>
@@ -295,7 +330,7 @@ app.get('/admin', (req, res) => {
     <div class="welcome row-between"><div><h1>Admin panel 👑</h1><p class="muted">Nalozi, misije i rešenja na jednom mestu.</p></div>
       <a class="btn glow" href="/resenje" target="_blank" rel="noopener">✨ Prikaži rešenja</a></div>
     ${flash(req)}
-    <div class="stats"><div><b>${db.users.length}</b><span>korisnica</span></div><div><b>${db.missions.length}</b><span>misija</span></div><div><b>${done.length}</b><span>rešeno</span></div></div>
+    <div class="stats"><div><b>${req.db.users.length}</b><span>korisnica</span></div><div><b>${req.db.missions.length}</b><span>misija</span></div><div><b>${done.length}</b><span>rešeno</span></div></div>
     <div class="cols">
       <section class="card"><h2>Novi nalog</h2>
         <form method="post" action="/admin/users">${c}
@@ -304,7 +339,7 @@ app.get('/admin', (req, res) => {
           <label>Misija (opciono)<input name="mission" maxlength="200" placeholder="npr. Misija Ruža"></label>
           <button class="btn full">Napravi nalog</button></form></section>
       <section class="card"><h2>Nova misija</h2>
-        ${db.users.length ? `<form method="post" action="/admin/missions">${c}
+        ${req.db.users.length ? `<form method="post" action="/admin/missions">${c}
           <label>Za korisnicu<select name="userId" required>${userOpts}</select></label>
           <label>Naziv misije<input name="title" required maxlength="200"></label>
           <label>Napomena (opciono)<textarea name="note" maxlength="1000" rows="3"></textarea></label>
@@ -317,7 +352,7 @@ app.get('/admin', (req, res) => {
 
 app.post('/admin/login', loginLimiter, checkCsrf, (req, res) => {
   const { username = '', password = '' } = req.body;
-  const ok = String(username).trim() === db.admin.username && bcrypt.compareSync(String(password), db.admin.passHash);
+  const ok = String(username).trim() === req.db.admin.username && bcrypt.compareSync(String(password), req.db.admin.passHash);
   if (!ok) return res.status(401).send(page('Admin prijava', loginForm(req, '/admin/login', 'Admin panel', 'Samo za kraljicu misija 👑', 'Pogrešni podaci.')));
   resetLimiter(req);
   regenerate(req, { role: 'admin' }, () => res.redirect('/admin'));
@@ -330,56 +365,56 @@ app.post('/admin/users', (req, res) => {
   const username = String(req.body.username || '').trim();
   const password = String(req.body.password || '');
   if (!/^[A-Za-z0-9_.\-čćšđžČĆŠĐŽ]{1,40}$/.test(username) || password.length < 4) { setFlash(req, 'err', 'Neispravno ime ili prekratka šifra (min 4).'); return res.redirect('/admin'); }
-  if (db.users.some((u) => u.username.toLowerCase() === username.toLowerCase()) || username.toLowerCase() === db.admin.username.toLowerCase()) { setFlash(req, 'err', 'To korisničko ime već postoji.'); return res.redirect('/admin'); }
+  if (req.db.users.some((u) => u.username.toLowerCase() === username.toLowerCase()) || username.toLowerCase() === req.db.admin.username.toLowerCase()) { setFlash(req, 'err', 'To korisničko ime već postoji.'); return res.redirect('/admin'); }
   const user = { id: newId(), username, passHash: bcrypt.hashSync(password, 12), createdAt: new Date().toISOString() };
-  db.users.push(user);
+  req.db.users.push(user);
   const title = String(req.body.mission || '').trim().slice(0, 200);
-  if (title) db.missions.push({ id: newId(), userId: user.id, title, note: '', createdAt: new Date().toISOString(), submission: null });
-  saveDb();
+  if (title) req.db.missions.push({ id: newId(), userId: user.id, title, note: '', createdAt: new Date().toISOString(), submission: null });
+  saveDb(req);
   setFlash(req, 'ok', `Nalog "${username}" je napravljen.`);
   res.redirect('/admin');
 });
 app.post('/admin/users/:id/password', (req, res) => {
-  const u = db.users.find((x) => x.id === req.params.id);
+  const u = req.db.users.find((x) => x.id === req.params.id);
   const password = String(req.body.password || '');
-  if (u && password.length >= 4) { u.passHash = bcrypt.hashSync(password, 12); saveDb(); setFlash(req, 'ok', `Šifra za "${u.username}" je promenjena.`); }
+  if (u && password.length >= 4) { u.passHash = bcrypt.hashSync(password, 12); saveDb(req); setFlash(req, 'ok', `Šifra za "${u.username}" je promenjena.`); }
   else setFlash(req, 'err', 'Šifra mora imati bar 4 znaka.');
   res.redirect('/admin');
 });
 app.post('/admin/users/:id/delete', (req, res) => {
-  const u = db.users.find((x) => x.id === req.params.id);
+  const u = req.db.users.find((x) => x.id === req.params.id);
   if (u) {
-    db.missions.filter((m) => m.userId === u.id).forEach((m) => m.submission && removeFile(m.submission.photo));
-    db.missions = db.missions.filter((m) => m.userId !== u.id);
-    db.users = db.users.filter((x) => x.id !== u.id);
-    saveDb(); setFlash(req, 'ok', `Korisnica "${u.username}" je obrisana.`);
+    req.db.missions.filter((m) => m.userId === u.id).forEach((m) => m.submission && removeFile(m.submission.photo));
+    req.db.missions = req.db.missions.filter((m) => m.userId !== u.id);
+    req.db.users = req.db.users.filter((x) => x.id !== u.id);
+    saveDb(req); setFlash(req, 'ok', `Korisnica "${u.username}" je obrisana.`);
   }
   res.redirect('/admin');
 });
 app.post('/admin/missions', (req, res) => {
-  const u = db.users.find((x) => x.id === req.body.userId);
+  const u = req.db.users.find((x) => x.id === req.body.userId);
   const title = String(req.body.title || '').trim().slice(0, 200);
   if (!u || !title) { setFlash(req, 'err', 'Izaberi korisnicu i upiši naziv misije.'); return res.redirect('/admin'); }
-  db.missions.push({ id: newId(), userId: u.id, title, note: String(req.body.note || '').trim().slice(0, 1000), createdAt: new Date().toISOString(), submission: null });
-  saveDb(); setFlash(req, 'ok', `Misija dodata za "${u.username}".`);
+  req.db.missions.push({ id: newId(), userId: u.id, title, note: String(req.body.note || '').trim().slice(0, 1000), createdAt: new Date().toISOString(), submission: null });
+  saveDb(req); setFlash(req, 'ok', `Misija dodata za "${u.username}".`);
   res.redirect('/admin');
 });
 app.post('/admin/missions/:id/delete', (req, res) => {
-  const m = db.missions.find((x) => x.id === req.params.id);
-  if (m) { if (m.submission) removeFile(m.submission.photo); db.missions = db.missions.filter((x) => x !== m); saveDb(); setFlash(req, 'ok', 'Misija obrisana.'); }
+  const m = req.db.missions.find((x) => x.id === req.params.id);
+  if (m) { if (m.submission) removeFile(m.submission.photo); req.db.missions = req.db.missions.filter((x) => x !== m); saveDb(req); setFlash(req, 'ok', 'Misija obrisana.'); }
   res.redirect('/admin');
 });
 app.post('/admin/missions/:id/reset', (req, res) => {
-  const m = db.missions.find((x) => x.id === req.params.id);
-  if (m && m.submission) { removeFile(m.submission.photo); m.submission = null; saveDb(); setFlash(req, 'ok', 'Rešenje poništeno.'); }
+  const m = req.db.missions.find((x) => x.id === req.params.id);
+  if (m && m.submission) { removeFile(m.submission.photo); m.submission = null; saveDb(req); setFlash(req, 'ok', 'Rešenje poništeno.'); }
   res.redirect('/admin');
 });
 
 /* ================= REŠENJA (prezentacija) ================= */
 app.get('/resenje', requireAdmin, (req, res) => {
-  const items = db.missions.filter((m) => m.submission)
+  const items = req.db.missions.filter((m) => m.submission)
     .sort((a, b) => a.submission.submittedAt.localeCompare(b.submission.submittedAt))
-    .map((m) => ({ m, u: db.users.find((x) => x.id === m.userId) }));
+    .map((m) => ({ m, u: req.db.users.find((x) => x.id === m.userId) }));
   if (!items.length) return res.send(page('Rešenja', `<div class="card center"><h1>Još nema rešenja 🌷</h1><p class="muted">Kad neko pošalje dokaz, pojaviće se ovde.</p><a class="btn" href="/admin">Nazad na panel</a></div>`));
 
   const slides = items.map(({ m, u }, i) => `<section class="slide" data-i="${i}">
@@ -407,5 +442,11 @@ app.get('/resenje', requireAdmin, (req, res) => {
 
 app.use((req, res) => res.status(404).send(page('Nema stranice', `<div class="card center"><h1>Ups 🙊</h1><p class="muted">Ova stranica ne postoji.</p><a class="btn" href="/">Početna</a></div>`)));
 app.use((err, req, res, next) => { console.error(err); res.status(500).send(page('Greška', `<div class="card center"><h1>Nešto je pošlo naopako 💔</h1></div>`)); });
+  return app;
+}
 
-app.listen(PORT, () => console.log(`Tajne misije rade na http://localhost:${PORT}`));
+const app = createApp(createStore());
+module.exports = app;
+module.exports.createApp = createApp;
+
+if (require.main === module) app.listen(PORT, () => console.log(`Tajne misije rade na http://localhost:${PORT}`));
